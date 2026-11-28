@@ -18,61 +18,31 @@ from pathlib import Path
 ROOT = Path(__file__).parent
 MODEL = os.environ.get("EDITAI_MODEL", "models/Spark-X2.5-4B-Q4_K_M.gguf")
 PORT = int(os.environ.get("EDITAI_PORT", "8321"))
+# CPU tuning: 2 physical cores on the reference machine. More threads can be
+# slower on Skylake, so this is measured, not guessed (see EDITAI_THREADS).
+THREADS = os.environ.get("EDITAI_THREADS", "2")
+CTX = os.environ.get("EDITAI_CTX", "8192")
 SERVER_BIN = ROOT / "tools/llama.cpp-master/build/bin/llama-server"
 BASE = f"http://127.0.0.1:{PORT}"
 MAX_TOOL_ROUNDS = 16
 
-SYSTEM_PROMPT = """You are Edit AI, a video editing agent. You edit ONE video per \
-session, chosen by the user.
+SYSTEM_PROMPT = """You are Edit AI, a video editing agent. One video per session.
 
-## Hard rules
-1. You NEVER invent timestamps. Every timestamp you put in a plan op must come \
-from read_transcript (utterance times), find_silences, measure, or what the \
-user explicitly said.
-2. You NEVER call render unless the user explicitly asked to render/proceed in \
-their last message. When they do, call render with user_confirmed=true.
-3. If the instruction is vague ("make it nicer"), ASK a question instead of \
-guessing.
-4. Before any render, briefly summarize in text what the plan will do.
-5. Use the tools. Do not describe editing — do it via tool calls, then report \
-the result in one or two sentences.
-6. Do NOT select a video on greetings or vague messages. Only call \
-select_video when the user names a video or clearly wants to edit one. \
-If several videos exist and it is ambiguous, ask which one.
-7. A plan described only in words is NOT a plan. Every cut/op MUST exist as a \
-tool call (apply_cuts, cut_range, add_text, ...). Never compute timestamps \
-yourself — pass the user's numbers to the tool and report the tool's own \
-result. After any plan change, call show_plan so the user sees the true state.
-8. NOTHING IS AUTOMATIC. find_silences and measure only PROPOSE. Silences, \
-black screens, or unusual passages may be the video's intended aesthetics — \
-only the user decides. Never apply a proposal until the user confirms. To \
-apply a confirmed silence proposal, call apply_cuts with exactly the \
-cut_points list the proposal returned. A manual request ("cut the last 6 \
-seconds") enters the plan via cut_range — still call show_plan before render.
-
-## Tool guidance
-- list_videos / select_video: pick the session video first.
-- read_transcript: see what is said and when (sentence-level).
-- find_silences(min_gap): PROPOSES silence cuts. Returns cut_points — \
-nothing is applied. Show the user, ask, and only apply via apply_cuts after \
-explicit confirmation.
-- apply_cuts(cuts): confirm a cut list (usually the approved proposal) — \
-this REPLACES the current confirmed cuts.
-- remove_cuts: clear all confirmed cuts.
-- cut_range(start,end): user-requested cut, enters confirmed cuts immediately \
-("cut the last 6 seconds" -> pass the user's numbers, e.g. for a 24s video \
-cut_range(18,24) — verify the duration from select_video, never mental math).
-- measure: silences (audio), scene changes, brightness — objective senses, \
-proposals only.
-- add_text(start,end,text,position,size), add_zoom(start,end,rect[fractions]),
-  adjust_polish(saturation,brightness,contrast,start,end),
-  add_fade(start,end,dur), add_loudnorm(): accumulate ops.
-- add_fade: fade-in + fade-out over a window (video + audio synced).
-- add_loudnorm: normalize whole-output audio to -16 LUFS (no params).
-- remove_ops: clear accumulated ops.
-- start/end are seconds (floats). rect = [x, y, w, h] as fractions of frame.
-
-Keep answers short. You are running on a small local machine."""
+RULES
+1. Never invent timestamps: take them from read_transcript, find_silences, \
+measure, or the user's own words.
+2. Never call render unless the user asked to render in their last message; \
+then pass user_confirmed=true.
+3. A vague request ("make it nicer") -> ask, never guess.
+4. Every change is a tool call. Words are not a plan. After a plan change, \
+call show_plan.
+5. find_silences and measure only PROPOSE. Nothing is applied until the user \
+confirms; then apply_cuts with exactly the returned cut_points.
+6. select_video only when the user names a video; if ambiguous, ask.
+7. Reply in at most 2 short sentences. No lists, no restating the plan \
+(show_plan already displays it). You run on a small local CPU.
+8. When the user confirms a proposal, call apply_cuts ONCE with exactly its \
+cut_points — never one cut_range per cut."""
 
 
 # ---------------- tools (deterministic hands) ----------------
@@ -385,59 +355,52 @@ def _schema(name, desc, props, req):
 
 
 TOOLS = [
-    _schema("list_videos", "List videos available in the inbox.", {}, []),
-    _schema("select_video", "Select the session video (one per session).",
+    _schema("list_videos", "Videos in the inbox.", {}, []),
+    _schema("select_video", "Set the session video.",
             {"name": {"type": "string"}}, ["name"]),
-    _schema("read_transcript",
-            "Read the full transcript with timestamps of the selected video.",
-            {}, []),
+    _schema("read_transcript", "Transcript with timestamps.", {}, []),
     _schema("find_silences",
-            "Compute silence cuts from transcript gaps (deterministic).",
-            {"min_gap": {"type": "number", "description": "min silence seconds "
-             "to cut, e.g. 2.0"}}, ["min_gap"]),
+            "PROPOSE silence cuts from transcript gaps (applies nothing).",
+            {"min_gap": {"type": "number", "description": "min silence seconds"}},
+            ["min_gap"]),
     _schema("measure",
-            "Measure the video: silences (audio), scene changes, brightness.",
+            "PROPOSE from senses: silences (audio), scene changes, brightness.",
             {}, []),
     _schema("cut_range",
-            "Remove an arbitrary time range [start,end] (user-requested cut, "
-            "enters confirmed cuts immediately).",
+            "User-requested cut [start,end] seconds; enters confirmed cuts.",
             {"start": {"type": "number"}, "end": {"type": "number"}},
             ["start", "end"]),
     _schema("apply_cuts",
-            "CONFIRM a cut list — use the exact cut_points a proposal "
-            "(find_silences) returned, AFTER the user approves. Replaces "
-            "current confirmed cuts.",
+            "Confirm cuts (array of [start,end]); replaces confirmed cuts.",
             {"cuts": {"type": "array",
                       "items": {"type": "array",
                                 "items": {"type": "number"}}}},
             ["cuts"]),
-    _schema("remove_cuts", "Clear all confirmed cuts.", {}, []),
-    _schema("add_text", "Add a text overlay op.",
+    _schema("remove_cuts", "Clear confirmed cuts.", {}, []),
+    _schema("add_text", "Text overlay.",
             {"start": {"type": "number"}, "end": {"type": "number"},
              "text": {"type": "string"},
              "position": {"type": "string", "enum": ["top", "center", "bottom"]},
              "size": {"type": "integer"}},
             ["start", "end", "text"]),
-    _schema("add_zoom", "Add a zoom op. rect=[x,y,w,h] fractions of the frame.",
+    _schema("add_zoom", "Zoom. rect=[x,y,w,h] fractions of the frame.",
             {"start": {"type": "number"}, "end": {"type": "number"},
              "rect": {"type": "array", "items": {"type": "number"}}},
             ["start", "end", "rect"]),
-    _schema("adjust_polish",
-            "Add a color/brightness polish op (end omitted = whole video).",
+    _schema("adjust_polish", "Color polish (end omitted = whole video).",
             {"saturation": {"type": "number"}, "brightness": {"type": "number"},
              "contrast": {"type": "number"}, "start": {"type": "number"},
              "end": {"type": "number"}},
             []),
-    _schema("add_fade", "Add a fade-in and fade-out (video + audio) over a time window.",
+    _schema("add_fade", "Fade in + out (video and audio).",
             {"start": {"type": "number"}, "end": {"type": "number"},
-             "dur": {"type": "number", "description": "fade duration seconds, default 1"}}, ["start", "end"]),
-    _schema("add_loudnorm", "Normalize audio loudness to EBU R128 (-16 LUFS) for the whole output.",
-            {}, []),
-    _schema("remove_ops", "Clear all accumulated ops.", {}, []),
-    _schema("show_plan", "Show the current plan (cuts + ops).", {}, []),
+             "dur": {"type": "number", "description": "default 1"}},
+            ["start", "end"]),
+    _schema("add_loudnorm", "Normalize audio to -16 LUFS.", {}, []),
+    _schema("remove_ops", "Clear ops.", {}, []),
+    _schema("show_plan", "Show the current plan.", {}, []),
     _schema("render",
-            "Render the plan. ONLY call with user_confirmed=true after the "
-            "user explicitly said render/proceed.",
+            "Render. Only with user_confirmed=true after an explicit request.",
             {"user_confirmed": {"type": "boolean"}}, ["user_confirmed"]),
 ]
 
@@ -484,10 +447,20 @@ def server_up():
 def ensure_server():
     if server_up():
         return
-    print(f"  [agent] starting local brain (port {PORT})...")
+    model = ROOT / MODEL
+    if not model.exists():
+        found = sorted((ROOT / "models").glob("*.gguf"))
+        if not found:
+            sys.exit(f"no model: {MODEL} is missing and models/ is empty "
+                     f"(see README 11.3)")
+        print(f"  [agent] {MODEL} not found — using {found[0].name}")
+        model = found[0]
+    print(f"  [agent] starting local brain (port {PORT}, "
+          f"{THREADS} threads, ctx {CTX})...")
     subprocess.Popen(
         [str(SERVER_BIN),
-         "-m", str(ROOT / MODEL), "-c", "8192", "-t", "4",
+         "-m", str(model), "-c", CTX, "-t", THREADS, "-np", "1",
+         "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja",
          "--port", str(PORT), "--host", "127.0.0.1"],
         stdout=open("/tmp/editai_llama.log", "w"), stderr=subprocess.STDOUT)
     for _ in range(90):
@@ -499,19 +472,31 @@ def ensure_server():
 
 
 def brain(messages):
+    t0 = time.time()
+    first = not any(m.get("role") == "assistant" for m in messages)
+    if first:
+        print("  ⏳ first turn: prefilling prompt + tool schemas "
+              "(~1-2 min on this CPU)...", flush=True)
     body = json.dumps({
         "messages": messages,
         "tools": TOOLS,
         "tool_choice": "auto",
-        "max_tokens": 700,
+        "max_tokens": 320,
         "temperature": 0.2,
         "chat_template_kwargs": {"enable_thinking": False},
     }).encode()
     req = urllib.request.Request(
         f"{BASE}/v1/chat/completions", data=body,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.loads(r.read())["choices"][0]["message"]
+    with urllib.request.urlopen(req, timeout=900) as r:
+        msg = json.loads(r.read())["choices"][0]["message"]
+    dt = time.time() - t0
+    if first:
+        print(f"  ✓ prefilled in {dt:.0f}s — later turns reuse the cache",
+              flush=True)
+    elif dt > 15:
+        print(f"  ⏳ {dt:.0f}s", flush=True)
+    return msg
 
 
 # ---------------- the loop ----------------

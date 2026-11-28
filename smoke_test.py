@@ -1,4 +1,4 @@
-"""smoke_test.py — Edit AI end-to-end verification.
+"""smoke_test.py — Braise end-to-end verification.
 
 Run after every change: python3 smoke_test.py
 Exit 0 = everything green. Restores job.json / plan files afterwards.
@@ -49,6 +49,18 @@ def t_registry():
     expect(schema_names == set(agent.TOOL_FNS),
            f"schema/fn mismatch: {schema_names ^ set(agent.TOOL_FNS)}")
     return f"{len(agent.TOOLS)} tools, schemas == functions"
+
+
+def t_core():
+    from firemotion.core.edl import build_plan
+    plan = build_plan("inbox/test_clip.mp4", 24.0,
+                      [[6, 9], [13, 16], [20, 23]])
+    expect(plan.segments == [[0.0, 6.0], [9.0, 13.0], [16.0, 20.0],
+                             [23.0, 24.0]],
+           f"core segments wrong: {plan.segments}")
+    expect(abs(plan.result_duration - 15.0) < 0.01,
+           f"core result {plan.result_duration} != 15.0")
+    return "core EDL matches reference (15.0s)"
 
 
 def t_validator():
@@ -211,10 +223,11 @@ def t_webui_import():
 # ---------------------------------------------------------------- main
 
 def main():
-    print("Edit AI smoke test")
+    print("Braise smoke test")
     print("=" * 60)
     check("compile", t_compile)
     check("tool registry", t_registry)
+    check("core EDL (firemotion)", t_core)
     check("validator", t_validator)
     check("silence math (proposal)", t_silence_math)
     check("propose → confirm → remove", t_apply_flow)

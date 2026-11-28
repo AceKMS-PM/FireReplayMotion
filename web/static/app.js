@@ -106,6 +106,14 @@ function play(url, label) {
 /* ---------- server calls ---------- */
 function updateBadge(state) {
   const badge = $("brain-badge");
+  if (state.brain_enabled === false) {
+    badge.textContent = "cerveau : désactivé";
+    badge.className = "badge off";
+    const input = $("chat-input");
+    input.disabled = true;
+    input.placeholder = "Cerveau désactivé (--no-brain) — plans et rendu disponibles";
+    return;
+  }
   badge.textContent = "brain: " + (state.brain_on ? "ON" : "off");
   badge.className = "badge " + (state.brain_on ? "on" : "off");
 }

@@ -1,4 +1,4 @@
-"""webui.py — Edit AI web interface (V1).
+"""webui.py — legacy Edit AI web interface (V1), served by `braise run`.
 
 One brain, three faces: CLI (agent.py), demo, web (this file).
 The web backend REUSES agent.py's tools, validator and brain management —
@@ -10,6 +10,7 @@ Run:  python3 webui.py          → open http://localhost:8080
       python3 webui.py 8090     → custom port
 """
 import json
+import os
 import re
 import sys
 import threading
@@ -21,6 +22,10 @@ import agent
 
 ROOT = Path(__file__).parent
 STATIC = ROOT / "web" / "static"
+
+# `braise run --no-brain` sets this. The harness stays fully usable for
+# files, plans and rendering; only the chat turn is refused.
+NO_BRAIN = os.environ.get("BRAISE_NO_BRAIN") == "1"
 
 # one session (localhost, single user in V1)
 session_lock = threading.Lock()
@@ -37,6 +42,10 @@ agent._register()  # activate the shared tool registry
 
 def _chat_worker(text):
     try:
+        if NO_BRAIN:
+            chat_status["error"] = ("cerveau désactivé — harness démarré avec "
+                                    "`braise run --no-brain`")
+            return
         if not agent.server_up():
             print("[webui] starting brain for chat...")
             agent.ensure_server()
@@ -68,7 +77,8 @@ def snapshot():
         "cuts": state.get("cuts", []),
         "min_gap": state.get("min_gap", 2.0),
         "plan": plan,
-        "brain_on": agent.server_up(),
+        "brain_enabled": not NO_BRAIN,
+        "brain_on": False if NO_BRAIN else agent.server_up(),
     }
 
 
@@ -173,6 +183,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
 
         if route == "/api/chat":
+            if NO_BRAIN:
+                self.send_json({"error": "cerveau désactivé — harness démarré "
+                                         "avec `braise run --no-brain`"}, 503)
+                return
             text = json.loads(body.decode()).get("text", "").strip()
             if not text:
                 self.send_json({"error": "empty message"})
@@ -236,8 +250,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Edit AI web UI — http://localhost:{port}  (Ctrl+C to stop)")
-    print("  brain starts on first chat; the Stop button frees the RAM")
+    print(f"Braise — http://localhost:{port}  (Ctrl+C to stop)")
+    if NO_BRAIN:
+        print("  mode sans cerveau : fichiers, plans et rendu disponibles")
+    else:
+        print("  brain starts on first chat; the Stop button frees the RAM")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

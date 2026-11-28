@@ -118,6 +118,7 @@ Verified result: 24 s → 15 s, three silences removed, rendered on hardware.
 
 **Try it:**
 ```
+sh lab/make_test_clip.sh   # the reference clip is not in git (inbox/*.mp4 ignored)
 python3 plan.py       # transcript → plan
 python3 review.py     # read the plan → type y
 python3 render.py     # → outbox/
@@ -337,10 +338,18 @@ Rules of thumb: instruct-tuned, tool-calling-capable (function calling), Q4_K_M 
 **From INSIDE the project directory** (all commands — the pipeline reads `inbox/`, `plans/`, `outbox/` relative to the current directory):
 
 ```
+sh lab/make_test_clip.sh # regenerate the 24 s reference clip (not in git)
 python3 smoke_test.py    # pipeline self-check (no brain needed)
 python3 agent.py         # starts the brain on first chat (port 8321)
 # or the web face:
 python3 webui.py         # → http://localhost:8080
 ```
 
-Environment variables: `EDITAI_MODEL` (path to GGUF), `EDITAI_PORT` (default 8321).
+Environment variables: `EDITAI_MODEL` (path to GGUF), `EDITAI_PORT` (default
+8321), `EDITAI_THREADS` (default 2 — on Skylake more threads can be slower),
+`EDITAI_CTX` (default 8192).
+
+**First-turn latency (CPU):** the system prompt + 16 tool schemas are ~1 400
+tokens. On a 2-core Skylake that prefill takes ~2 minutes; every later turn
+reuses the KV cache and prefills only the delta (~10–40 s). The agent prints a
+`⏳ first turn` marker so a slow start is not mistaken for a hang.

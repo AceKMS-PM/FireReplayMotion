@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "braise"
+version = "0.1.0"
+description = "Braise — post-production vidéo locale, CLI-first, cerveau optionnel."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["video", "editing", "ffmpeg", "agent", "local-llm", "cli"]
+
+[project.scripts]
+braise = "firemotion.cli:main"
+
+[project.urls]
+Repository = "https://github.com/AceKMS-PM/FireReplayMotion"
+
+[tool.setuptools.packages.find]
+include = ["firemotion*"]
